@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import re
+import time
 import uuid
 import zipfile
 from datetime import datetime
@@ -213,6 +214,19 @@ class OAuthLoginFinishRequest(BaseModel):
     session_id: str = ""
     callback: str = ""
     target_group_id: str | None = None
+
+
+class PurchaseAccountPreviewRequest(BaseModel):
+    """Text submitted for a masked, non-network format preview."""
+    text: str = ""
+
+
+class PurchaseAccountImportRequest(BaseModel):
+    """Purchase text plus the account pool routing choices for one batch."""
+    text: str = ""
+    skip_invalid: bool = False
+    target_group_id: str | None = None
+    proxy: str = ""
 
 
 def _account_payload_token(item: dict[str, Any]) -> str:
@@ -530,6 +544,10 @@ def _refresh_error_context() -> tuple[dict[str, str], list[str], list[str]]:
             value = _clean_text(account.get(key))
             if value:
                 sensitive_values.append(value)
+        for key in ("password", "totp_secret"):
+            value = _clean_text(account.get(key))
+            if value:
+                sensitive_values.append(value)
         proxy = _clean_text(account.get("proxy"))
         if proxy:
             proxy_values.append(proxy)
@@ -551,6 +569,10 @@ def _selected_refresh_context(
     for token, _account_id in targets:
         account = account_service.get_account(token) or {}
         for key in ("refresh_token", "id_token"):
+            value = _clean_text(account.get(key))
+            if value:
+                sensitive_values.append(value)
+        for key in ("password", "totp_secret"):
             value = _clean_text(account.get(key))
             if value:
                 sensitive_values.append(value)
@@ -924,6 +946,12 @@ def _account_operation_progress_for_api(
         payload,
         legacy_sync_alias=legacy_sync_alias,
     ))
+    if "failed" in result:
+        failed = max(0, int(result.get("failed") or 0))
+        if failed:
+            payload["status_label"] = "部分完成"
+            payload["tone"] = "warning"
+            payload["message"] = f"任务部分完成 · 失败 {failed}"
     return payload
 
 
@@ -1440,6 +1468,10 @@ def create_router() -> APIRouter:
             if account_id:
                 targets.append((active_token, account_id))
             for key in ("refresh_token", "id_token"):
+                value = _clean_text((account or {}).get(key))
+                if value:
+                    sensitive_values.append(value)
+            for key in ("password", "totp_secret"):
                 value = _clean_text((account or {}).get(key))
                 if value:
                     sensitive_values.append(value)
@@ -2303,6 +2335,67 @@ def create_router() -> APIRouter:
             synced=0,
             updated_ids=[account_id],
         )
+
+    @router.post("/api/accounts/purchase-import/preview")
+    async def preview_purchase_accounts(
+            body: PurchaseAccountPreviewRequest,
+            authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        from services.account_purchase_import import preview_purchase_text
+
+        try:
+            return await run_in_threadpool(preview_purchase_text, body.text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/accounts/purchase-import")
+    async def import_purchase_accounts(
+            body: PurchaseAccountImportRequest,
+            authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        from services.account_purchase_import import parse_purchase_text, purchase_import_service
+
+        target_group_id = _target_account_group_id(body.target_group_id)
+        try:
+            records, errors, _duplicates = await run_in_threadpool(parse_purchase_text, body.text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+        if errors and not body.skip_invalid:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "账号文本存在格式错误，请先修正或选择跳过错误行"},
+            )
+        if not records:
+            raise HTTPException(status_code=400, detail={"error": "没有可导入的有效账号"})
+        progress_id = str(uuid.uuid4())
+        started_at = str(time.monotonic())
+        account_service.init_refresh_progress(progress_id, len(records) + len(errors))
+
+        async def _do_purchase_import() -> None:
+            try:
+                await run_in_threadpool(
+                    purchase_import_service.start,
+                    body.text,
+                    skip_invalid=body.skip_invalid,
+                    target_group_id=target_group_id,
+                    proxy=body.proxy,
+                    progress_id=progress_id,
+                    start_at=started_at,
+                )
+            except Exception:
+                account_service.finish_refresh_progress(
+                    progress_id,
+                    error="购买账号导入失败",
+                )
+
+        _schedule_account_operation(_do_purchase_import())
+        return {
+            "progress_id": progress_id,
+            "target_ids": [],
+            "errors": [],
+        }
 
     @router.get("/api/cpa/pools")
     async def list_cpa_pools(authorization: str | None = Header(default=None)):

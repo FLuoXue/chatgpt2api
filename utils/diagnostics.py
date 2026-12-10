@@ -41,6 +41,9 @@ _DIAGNOSTIC_SECRET_KEYS = {
     "proxy_authorization",
     "proxyauthorization",
     "password",
+    "totp",
+    "totp_secret",
+    "totpsecret",
     "proxy_password",
     "proxypassword",
 }
@@ -121,7 +124,7 @@ def sanitize_diagnostic_text(
     )
     text = re.sub(
         r"(?i)((?<![a-z0-9_])[\"']?(?:access[_-]?token|refresh[_-]?token|"
-        r"id[_-]?token|password)"
+        r"id[_-]?token|password|totp(?:_?secret)?)"
         r"[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'&}]+",
         r"\1[credential]",
         text,

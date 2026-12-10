@@ -33,6 +33,10 @@
 ## 访问与并发规则
 
 - 账号写入必须通过账号服务和 Account Repository。
+- 购买账号导入会把邮箱、密码、Base32 TOTP、AT、RT 和 ID Token 保存在现有
+  Account Repository 的账号 JSON 中，不新增表。密码和 TOTP 不出现在账号列表、
+  详情或操作事件中，但当前数据库记录本身未做字段级加密；数据库文件、备份和
+  文件权限属于凭据保护边界。完整账号备份会包含这些字段，必须按敏感凭据保管。
 - 日志分页、筛选、删除和保留策略通过 Call Record Repository 执行。
 - Dashboard 正常同步只读取状态序号之后新增的 Call Record，并原子累加受影响的小时行；用户在日志页删除记录和自动保留清理不会旋转 Call Record 游标，因此不收缩已经形成的 30 天投影；账号卡片、当前并发和运行环境不建立 Dashboard 持久化副本。
 - 所有领域 Repository 共享一个进程级 Engine，但不共享可变业务状态。

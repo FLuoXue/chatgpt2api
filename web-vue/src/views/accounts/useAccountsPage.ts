@@ -240,6 +240,10 @@ export function useAccountsPage() {
   const oauthRedirectUriPrefix = accountImport.oauthRedirectUriPrefix
   const manualTokenText = accountImport.manualTokenText
   const sessionJsonText = accountImport.sessionJsonText
+  const purchaseText = accountImport.purchaseText
+  const purchaseProxy = accountImport.purchaseProxy
+  const purchaseSkipInvalid = accountImport.purchaseSkipInvalid
+  const purchasePreview = accountImport.purchasePreview
 
   const accountBulkActions = useAccountBulkActionsRuntime({
     bulkProgress,
@@ -321,11 +325,15 @@ export function useAccountsPage() {
   const selectAllMatching = accountSelection.selectAllMatching
 
   const setImportMode = accountImport.setImportMode
+  const updatePurchaseText = accountImport.updatePurchaseText
   const openImportModal = accountImport.openImportModal
   const closeImportModal = accountImport.closeImportModal
   const importManualTokenText = accountImport.importManualTokenText
   const importTokenTextFile = accountImport.importTokenTextFile
   const importSessionJson = accountImport.importSessionJson
+  const checkPurchaseImport = accountImport.checkPurchaseImport
+  const loadPurchaseTextFile = accountImport.loadPurchaseTextFile
+  const startPurchaseImport = accountImport.startPurchaseImport
   const startOAuthLogin = accountImport.startOAuthLogin
   const openOAuthAuthorizeUrl = accountImport.openOAuthAuthorizeUrl
   const copyOAuthAuthorizeUrl = accountImport.copyOAuthAuthorizeUrl
@@ -448,6 +456,10 @@ export function useAccountsPage() {
     oauthRedirectUriPrefix,
     manualTokenText,
     sessionJsonText,
+    purchaseText,
+    purchaseProxy,
+    purchaseSkipInvalid,
+    purchasePreview,
     accountGroups,
     proxyGroups,
     accountGroupsLoading,
@@ -490,6 +502,7 @@ export function useAccountsPage() {
     selectAllMatching,
     selectAllAccounts: accountSelection.selectAllAccounts,
     setImportMode,
+    updatePurchaseText,
     openImportModal,
     closeImportModal,
     loadAccountGroups,
@@ -509,6 +522,9 @@ export function useAccountsPage() {
     importManualTokenText,
     importTokenTextFile,
     importSessionJson,
+    checkPurchaseImport,
+    loadPurchaseTextFile,
+    startPurchaseImport,
     startOAuthLogin,
     openOAuthAuthorizeUrl,
     copyOAuthAuthorizeUrl,

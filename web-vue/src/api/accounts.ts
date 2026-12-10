@@ -2,7 +2,7 @@ import apiClient, { type ApiResponse, withResponseMetadata } from './client'
 import type { ProxyGroup } from './proxy'
 
 export type AccountLane = 'fast' | 'thinking' | 'pro'
-export type AccountSourceType = 'web' | 'codex'
+export type AccountSourceType = 'web' | 'codex' | 'purchase'
 export type AccountBackendStatus = '正常' | '限流' | '异常' | '禁用'
 export type AccountStatusCategory = 'normal' | 'limited' | 'abnormal' | 'disabled'
 export type AccountEnabledAction = 'enable' | 'disable'
@@ -69,6 +69,7 @@ export interface Account {
   memory_actions: { key: AccountMemoryAction; label: string }[]
   refresh_token_invalid_at?: number | null
   last_token_refresh_at?: number | null
+  last_password_relogin_at?: number | null
   last_token_refresh_error?: string | null
   last_token_refresh_error_at?: number | null
   quota_remaining: number
@@ -627,6 +628,13 @@ export const accountsApi = {
       `/api/accounts/${encodeURIComponent(cleanString(accountId))}/refresh-token`,
     )
     return cleanString(response.refresh_token)
+  },
+
+  getOperationProgress: async (progressId: string) => {
+    const raw = await apiClient.get<never, AccountOperationProgress>(
+      `/api/accounts/operations/${encodeURIComponent(cleanString(progressId))}`,
+    )
+    return { ...raw, ...accountOperationPresentation(raw) }
   },
 
   listGroups: () =>

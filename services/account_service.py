@@ -44,6 +44,7 @@ from utils.helper import anonymize_token
 
 _RemoteCheckMarker = tuple[str, str, str, str, bool | None, str, str]
 _CredentialGeneration = tuple[str, str, str]
+_PasswordReloginGeneration = tuple[str, str, str, str, str]
 
 
 
@@ -153,6 +154,9 @@ class AccountService:
         self._lock = Lock()
         self._oauth_refresh_flights_lock = Lock()
         self._oauth_refresh_flights: dict[_CredentialGeneration, Future[str]] = {}
+        self._password_relogin_flights: dict[_PasswordReloginGeneration, Future[str]] = {}
+        self._password_relogin_lock = Lock()
+        self._password_relogin_error_at: dict[_PasswordReloginGeneration, float] = {}
         self._memory_active_account_ids: set[str] = set()
         self._image_slot_condition = Condition(self._lock)
         self._account_snapshot_refresh_lock = Lock()
@@ -225,6 +229,8 @@ class AccountService:
             "last_remote_check_error",
             "last_refresh_error",
             "last_token_refresh_error",
+            "memory_operation_error",
+            "memory_clear_error",
         ):
             value = account.get(key)
             if not isinstance(value, str):
@@ -692,6 +698,11 @@ class AccountService:
         removed_tokens = {str(token or "").strip() for token in tokens if token}
         if not removed_tokens:
             return
+        self._password_relogin_error_at = {
+            generation: failed_at
+            for generation, failed_at in self._password_relogin_error_at.items()
+            if generation[0] not in removed_tokens
+        }
         for token in removed_tokens:
             self._image_inflight.pop(token, None)
         self._token_aliases = {
@@ -725,6 +736,8 @@ class AccountService:
         self,
         *,
         expected_credential_generation: _CredentialGeneration | None = None,
+        expected_password: str | None = None,
+        expected_totp_secret: str | None = None,
         expected_memory_operation: tuple[str, str] | None = None,
         conflict_existing_tokens: set[str] | None = None,
     ) -> bool:
@@ -767,6 +780,32 @@ class AccountService:
                                 remote_account,
                             )
                             != expected_credential_generation
+                        ):
+                            self._apply_account_view_locked(
+                                remote,
+                                persisted_accounts=remote,
+                                revision=snapshot.revision,
+                            )
+                            return False
+                    if (
+                        expected_credential_generation is not None
+                        and (expected_password is not None or expected_totp_secret is not None)
+                    ):
+                        expected_token = expected_credential_generation[0]
+                        remote_account = remote.get(expected_token)
+                        if (
+                            remote_account is not None
+                            and (
+                                (
+                                    expected_password is not None
+                                    and str(remote_account.get("password") or "") != expected_password
+                                )
+                                or (
+                                    expected_totp_secret is not None
+                                    and str(remote_account.get("totp_secret") or "").strip()
+                                    != expected_totp_secret
+                                )
+                            )
                         ):
                             self._apply_account_view_locked(
                                 remote,
@@ -831,6 +870,10 @@ class AccountService:
                 str(account.get("last_remote_check_result") or "").strip().lower() == "invalid"
             ),
             refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+            has_password_relogin=bool(
+                str(account.get("email") or "").strip()
+                and str(account.get("password") or "")
+            ),
         )
         if credential_availability.status == "unavailable":
             return False
@@ -890,6 +933,8 @@ class AccountService:
     @staticmethod
     def _normalize_source_type(value: object) -> str:
         raw = str(value or "").strip().lower()
+        if raw in {"purchase", "purchased"}:
+            return "purchase"
         if raw in {"codex", "cpa", "cpa_json", "remote_cpa", "sub2api"}:
             return "codex"
         return "web"
@@ -1023,7 +1068,7 @@ class AccountService:
         normalized["status"] = self._normalize_account_status(normalized.get("status"), normalized)
         normalized.pop("enabled", None)
         normalized.pop("auto_disabled", None)
-        normalized["email"] = normalized.get("email") or None
+        normalized["email"] = str(normalized.get("email") or "").strip().lower() or None
         normalized["user_id"] = normalized.get("user_id") or None
         normalized["proxy"] = str(normalized.get("proxy") or "").strip()
         source_type = normalized.get("source_type")
@@ -1032,6 +1077,14 @@ class AccountService:
         normalized["source_type"] = self._normalize_source_type(source_type)
         if not has_explicit_quota and derived_quota is not None:
             normalized["quota"] = derived_quota
+        if normalized.get("password") not in (None, ""):
+            normalized["password"] = str(normalized.get("password") or "")
+        totp_secret = normalized.get("totp_secret") or normalized.get("totp")
+        if totp_secret:
+            normalized["totp_secret"] = str(totp_secret).replace(" ", "").replace("-", "").upper()
+        else:
+            normalized.pop("totp_secret", None)
+        normalized.pop("totp", None)
         normalized["quota"] = self._quota_value(normalized.get("quota"), 0)
         has_explicit_quota_state = self._has_value(normalized.get("image_quota_unknown"))
         if derived_unknown is not None and not has_explicit_quota_state:
@@ -1091,6 +1144,7 @@ class AccountService:
             normalized.pop("pending_auth_verification_id", None)
 
         normalized["last_token_refresh_at"] = normalized.get("last_token_refresh_at") or None
+        normalized["last_password_relogin_at"] = normalized.get("last_password_relogin_at") or None
         normalized["last_token_refresh_error"] = normalized.get("last_token_refresh_error") or None
         normalized["last_token_refresh_error_at"] = normalized.get("last_token_refresh_error_at") or None
         normalized["refresh_token_invalid_at"] = normalized.get("refresh_token_invalid_at") or None
@@ -1098,12 +1152,16 @@ class AccountService:
             normalized.get("access_token"),
             normalized.get("refresh_token"),
             normalized.get("id_token"),
+            normalized.get("password"),
+            normalized.get("totp_secret"),
         )
         diagnostic_proxies = (normalized.get("proxy"),)
         for key in (
             "last_remote_check_error",
             "last_refresh_error",
             "last_token_refresh_error",
+            "memory_operation_error",
+            "memory_clear_error",
         ):
             if normalized.get(key):
                 normalized[key] = sanitize_diagnostic_text(
@@ -1227,6 +1285,20 @@ class AccountService:
             str(item.get("last_token_refresh_at") or "").strip(),
         )
 
+    @staticmethod
+    def _password_relogin_generation(
+        access_token: str,
+        account: dict | None,
+    ) -> _PasswordReloginGeneration:
+        item = account or {}
+        return (
+            str(item.get("access_token") or access_token or "").strip(),
+            str(item.get("refresh_token") or "").strip(),
+            str(item.get("last_token_refresh_at") or "").strip(),
+            str(item.get("password") or ""),
+            str(item.get("totp_secret") or "").strip(),
+        )
+
     def _record_token_refresh_error(
         self,
         access_token: str,
@@ -1285,6 +1357,51 @@ class AccountService:
         )
         return True
 
+    def _record_password_relogin_error(
+        self,
+        access_token: str,
+        event: str,
+        error: str,
+        *,
+        expected_credentials: _PasswordReloginGeneration,
+    ) -> bool:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            resolved = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(resolved)
+            if (
+                current is None
+                or self._password_relogin_generation(resolved, current) != expected_credentials
+            ):
+                return False
+            next_item = dict(current)
+            next_item["last_token_refresh_error"] = "password_relogin_failed"
+            next_item["last_token_refresh_error_at"] = now
+            account = self._normalize_account(next_item)
+            if account is None:
+                return False
+            self._accounts[resolved] = account
+            if not self._save_accounts(
+                expected_credential_generation=(
+                    expected_credentials[0],
+                    expected_credentials[1],
+                    expected_credentials[2],
+                ),
+                expected_password=expected_credentials[3],
+                expected_totp_secret=expected_credentials[4],
+            ):
+                return False
+        log_service.add(
+            LOG_TYPE_ACCOUNT,
+            "邮箱密码重登失败",
+            {
+                "source": event,
+                "token": anonymize_token(resolved),
+                "error": str(error or "password relogin failed")[:500],
+            },
+        )
+        return True
+
     @staticmethod
     def _credential_error_text(
         error: object,
@@ -1300,6 +1417,8 @@ class AccountService:
                 account.get("access_token"),
                 account.get("refresh_token"),
                 account.get("id_token"),
+                account.get("password"),
+                account.get("totp_secret"),
             ),
             proxy_values=(account.get("proxy"),),
             limit=2000,
@@ -1360,6 +1479,50 @@ class AccountService:
             }
         finally:
             session.close()
+
+    def _try_saved_password_login(
+        self,
+        active_token: str,
+        account: dict,
+        *,
+        event: str,
+        raise_on_error: bool,
+    ) -> str | None:
+        if not (
+            str(account.get("email") or "").strip()
+            and str(account.get("password") or "")
+        ):
+            return None
+        generation = self._password_relogin_generation(active_token, account)
+        error_at = self._password_relogin_error_at.get(generation)
+        if (
+            not raise_on_error
+            and error_at is not None
+            and time.monotonic() - error_at < self._TOKEN_REFRESH_ERROR_BACKOFF_SECONDS
+        ):
+            return None
+        try:
+            result = self._relogin_with_password(
+                active_token,
+                account,
+                event=f"{event}:password_relogin",
+            )
+            self._password_relogin_error_at.pop(generation, None)
+            return result
+        except RefreshCredentialsChangedError:
+            raise
+        except OAuthRefreshError:
+            if self._password_relogin_generation(active_token, account) == generation:
+                self._password_relogin_error_at[generation] = time.monotonic()
+            if raise_on_error:
+                raise
+            return None
+        except Exception:
+            if self._password_relogin_generation(active_token, account) == generation:
+                self._password_relogin_error_at[generation] = time.monotonic()
+            if raise_on_error:
+                raise
+            return None
 
     def _move_account_runtime_token_locked(
         self,
@@ -1450,6 +1613,9 @@ class AccountService:
         expected_access_token: str | None = None,
         expected_refresh_token: str,
         expected_last_token_refresh_at: str | None = None,
+        expected_password: str | None = None,
+        expected_totp_secret: str | None = None,
+        event_message: str = "refresh_token 已刷新 access_token",
     ) -> str:
         now = datetime.now(timezone.utc).isoformat()
         expected_access_token = expected_access_token or old_access_token
@@ -1464,6 +1630,13 @@ class AccountService:
             if current is None:
                 raise RefreshCredentialsChangedError()
             if self._credential_generation(old_token, current) != expected_generation:
+                raise RefreshCredentialsChangedError()
+            if expected_password is not None and str(current.get("password") or "") != expected_password:
+                raise RefreshCredentialsChangedError()
+            if (
+                expected_totp_secret is not None
+                and str(current.get("totp_secret") or "").strip() != expected_totp_secret
+            ):
                 raise RefreshCredentialsChangedError()
             new_token = str(token_data.get("access_token") or old_token).strip()
             if not new_token:
@@ -1483,9 +1656,13 @@ class AccountService:
                     current.get("access_token"),
                     current.get("refresh_token"),
                     current.get("id_token"),
+                    current.get("password"),
+                    current.get("totp_secret"),
                 ],
             )
             next_item["last_token_refresh_at"] = now
+            if event.endswith("password_relogin"):
+                next_item["last_password_relogin_at"] = now
             next_item["last_token_refresh_error"] = None
             next_item["last_token_refresh_error_at"] = None
             next_item["refresh_token_invalid_at"] = None
@@ -1518,6 +1695,8 @@ class AccountService:
             self._accounts[new_token] = account
             saved = self._save_accounts(
                 expected_credential_generation=expected_generation,
+                expected_password=expected_password,
+                expected_totp_secret=expected_totp_secret,
             )
             final_token = (
                 new_token
@@ -1532,6 +1711,20 @@ class AccountService:
                 )
             )
             if not saved or final_token != new_token:
+                if expected_password is not None or expected_totp_secret is not None:
+                    current_token, current_account = self._get_account_for_token(old_token)
+                    if current_account is not None and (
+                        (
+                            expected_password is not None
+                            and str(current_account.get("password") or "") != expected_password
+                        )
+                        or (
+                            expected_totp_secret is not None
+                            and str(current_account.get("totp_secret") or "").strip()
+                            != expected_totp_secret
+                        )
+                    ):
+                        raise RefreshCredentialsChangedError()
                 if final_token:
                     self._move_account_runtime_token_locked(
                         final_token,
@@ -1550,7 +1743,7 @@ class AccountService:
 
         log_service.add(
             LOG_TYPE_ACCOUNT,
-            "refresh_token 已刷新 access_token",
+            event_message,
             {"source": event, "token": anonymize_token(new_token), "rotated": rotated},
         )
         return new_token
@@ -1609,6 +1802,146 @@ class AccountService:
             ),
         )
 
+    def _relogin_with_password_owner(
+        self,
+        active_token: str,
+        account: dict,
+        *,
+        event: str,
+        expected_credentials: _PasswordReloginGeneration,
+    ) -> str:
+        """Use saved purchase credentials after RT is absent or unusable."""
+        from services.account_password_login import authenticate
+
+        email = str(account.get("email") or "").strip()
+        password = str(account.get("password") or "")
+        totp_secret = str(account.get("totp_secret") or account.get("totp") or "").strip()
+        if not email or not password:
+            raise TerminalRefreshTokenError(
+                400,
+                "password_relogin_unavailable",
+                "saved email or password is missing",
+            )
+        try:
+            token_data = authenticate(
+                email,
+                password,
+                totp_secret,
+                proxy=str(account.get("proxy") or "").strip(),
+            )
+        except Exception as exc:
+            code = "password_relogin_failed"
+            self._record_password_relogin_error(
+                active_token,
+                event,
+                code,
+                expected_credentials=expected_credentials,
+            )
+            raise OAuthRefreshError(400, code, "saved password login failed") from None
+        return self._apply_refreshed_tokens(
+            active_token,
+            token_data,
+            event,
+            expected_access_token=expected_credentials[0],
+            expected_refresh_token=expected_credentials[1],
+            expected_last_token_refresh_at=expected_credentials[2],
+            expected_password=expected_credentials[3],
+            expected_totp_secret=expected_credentials[4],
+            event_message="邮箱密码登录已刷新 access_token",
+        )
+
+    def _recover_access_token_after_rt_failure(
+        self,
+        active_token: str,
+        account: dict,
+        exc: TerminalRefreshTokenError,
+        *,
+        event: str,
+        expected_access_token: str,
+        expected_refresh_token: str,
+        expected_last_token_refresh_at: str,
+        credential_attempt: int,
+    ) -> str | None:
+        if not (
+            str(account.get("email") or "").strip()
+            and str(account.get("password") or "")
+        ):
+            return None
+        try:
+            return self._try_saved_password_login(
+                active_token,
+                account,
+                event=event,
+                raise_on_error=True,
+            )
+        except RefreshCredentialsChangedError:
+            raise
+        except OAuthRefreshError as password_error:
+            current_token, current_refresh_token, current = self._credential_snapshot(active_token)
+            if not current or (current_token, current_refresh_token) != (
+                expected_access_token,
+                expected_refresh_token,
+            ):
+                raise RefreshCredentialsChangedError() from password_error
+            self._record_token_refresh_error(
+                active_token,
+                event,
+                "password_relogin_failed",
+                expected_access_token=expected_access_token,
+                expected_refresh_token=expected_refresh_token,
+                expected_last_token_refresh_at=expected_last_token_refresh_at,
+                terminal=True,
+            )
+            raise password_error
+        except Exception as password_error:
+            current_token, current_refresh_token, current = self._credential_snapshot(active_token)
+            if not current or (current_token, current_refresh_token) != (
+                expected_access_token,
+                expected_refresh_token,
+            ):
+                raise RefreshCredentialsChangedError() from password_error
+            raise
+
+    def _relogin_with_password(
+        self,
+        active_token: str,
+        account: dict,
+        *,
+        event: str,
+    ) -> str:
+        """Share one password login across concurrent callers for one credential set."""
+        key = self._password_relogin_generation(active_token, account)
+        with self._password_relogin_lock:
+            future = self._password_relogin_flights.get(key)
+            owner = future is None
+            if future is None:
+                future = Future()
+                self._password_relogin_flights[key] = future
+        if owner:
+            try:
+                result = self._relogin_with_password_owner(
+                    active_token,
+                    account,
+                    event=event,
+                    expected_credentials=key,
+                )
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+        try:
+            return future.result()
+        except OAuthRefreshError:
+            current_token, current = self._get_account_for_token(active_token)
+            if current is None or self._password_relogin_generation(current_token, current) != key:
+                raise RefreshCredentialsChangedError() from None
+            raise
+        finally:
+            if owner:
+                with self._password_relogin_lock:
+                    if self._password_relogin_flights.get(key) is future:
+                        self._password_relogin_flights.pop(key, None)
+
     def _maintain_access_token(
         self,
         access_token: str,
@@ -1630,6 +1963,10 @@ class AccountService:
             needs_refresh = self._token_needs_refresh(active_token, force=force)
             refresh_backoff = not force and self._recent_token_refresh_error(account)
             refresh_token = str(account.get("refresh_token") or "").strip()
+            has_password_relogin = bool(
+                str(account.get("email") or "").strip()
+                and str(account.get("password") or "")
+            )
             current_generation = self._credential_generation(active_token, account)
             if (
                 expected_credentials is not None
@@ -1637,10 +1974,28 @@ class AccountService:
             ):
                 raise RefreshCredentialsChangedError()
             if not refresh_token:
+                if has_password_relogin and (needs_refresh or force):
+                    refreshed = self._try_saved_password_login(
+                        active_token,
+                        account,
+                        event=event,
+                        raise_on_error=raise_on_error,
+                    )
+                    if refreshed is not None:
+                        return refreshed
                 return active_token
-            if account.get("refresh_token_invalid_at") and not force:
+            if account.get("refresh_token_invalid_at"):
+                if has_password_relogin:
+                    refreshed = self._try_saved_password_login(
+                        active_token,
+                        account,
+                        event=event,
+                        raise_on_error=raise_on_error,
+                    )
+                    if refreshed is not None:
+                        return refreshed
                 remaining = self._token_expires_in(active_token)
-                if remaining is None or remaining > 0:
+                if not force and (remaining is None or remaining > 0):
                     return active_token
                 raise TerminalRefreshTokenError(
                     400,
@@ -1715,6 +2070,18 @@ class AccountService:
                         access_token = current_token
                         continue
                     raise RefreshCredentialsChangedError() from exc
+                refreshed = self._recover_access_token_after_rt_failure(
+                    active_token,
+                    account,
+                    exc,
+                    event=event,
+                    expected_access_token=expected_access_token,
+                    expected_refresh_token=expected_refresh_token,
+                    expected_last_token_refresh_at=expected_last_token_refresh_at,
+                    credential_attempt=credential_attempt,
+                )
+                if refreshed is not None:
+                    return refreshed
                 error_str = str(exc)
                 recorded = self._record_token_refresh_error(
                     active_token,
@@ -2697,6 +3064,84 @@ class AccountService:
             result["item_results"] = aligned_results
         return result
 
+    def import_purchase_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save one purchased account without replacing concurrent account state."""
+        if not isinstance(payload, dict):
+            raise ValueError("account payload is required")
+        email = str(payload.get("email") or "").strip().lower()
+        access_token = self._account_payload_token(payload)
+        if not email or not access_token:
+            raise ValueError("email and access_token are required")
+        with self._lock:
+            existing_token = next(
+                (
+                    token
+                    for token, account in self._accounts.items()
+                    if str(account.get("email") or "").strip().lower() == email
+                ),
+                "",
+            )
+            target_token = existing_token or access_token
+            current = self._accounts.get(target_token)
+            incoming = self._prepare_account_payload(
+                {
+                    **payload,
+                    "access_token": access_token,
+                    "email": email,
+                }
+            )
+            if incoming is None:
+                raise ValueError("account payload is invalid")
+            if current is not None:
+                generation = self._credential_generation(target_token, current)
+                if target_token != access_token and access_token in self._accounts:
+                    raise ValueError("account access token already belongs to another account")
+                merged = {**current, **incoming, "access_token": access_token}
+                if target_token != access_token:
+                    fingerprints = self._normalize_access_token_fingerprints(
+                        current.get("access_token_fingerprints"),
+                        target_token,
+                    )
+                    merged["access_token_fingerprints"] = fingerprints
+                account = self._normalize_account(merged)
+                if account is None:
+                    raise ValueError("account payload is invalid")
+                if target_token != access_token:
+                    self._accounts.pop(target_token, None)
+                self._accounts[access_token] = account
+                if not self._save_accounts(expected_credential_generation=generation):
+                    raise RefreshCredentialsChangedError()
+                if target_token != access_token:
+                    self._move_account_runtime_token_locked(access_token, {target_token})
+                persisted = self._accounts.get(access_token)
+                if persisted is None:
+                    raise RefreshCredentialsChangedError()
+                return {"created": False, "account": dict(persisted)}
+
+            fingerprint = self._access_token_fingerprint(access_token)
+            if any(
+                fingerprint
+                in self._normalize_access_token_fingerprints(
+                    account.get("access_token_fingerprints"),
+                    token,
+                )
+                for token, account in self._accounts.items()
+            ):
+                raise ValueError("access token already belongs to another account")
+            incoming["created_at"] = self._now()
+            account = self._normalize_account(incoming)
+            if account is None:
+                raise ValueError("account payload is invalid")
+            self._accounts[access_token] = account
+            if not self._save_accounts():
+                raise RefreshCredentialsChangedError()
+            self._cumulative_total += 1
+            self._save_cumulative_total()
+            persisted = self._accounts.get(access_token)
+            if persisted is None:
+                raise RefreshCredentialsChangedError()
+            return {"created": True, "account": dict(persisted)}
+
     @account_processing_batch
     def add_accounts(self, tokens: list[str], source_type: str = "web", return_items: bool = True) -> dict:
         tokens = list(dict.fromkeys(token for token in tokens if token))
@@ -3268,6 +3713,8 @@ class AccountService:
                         current.get("access_token"),
                         current.get("refresh_token"),
                         current.get("id_token"),
+                        current.get("password"),
+                        current.get("totp_secret"),
                     ],
                 )
                 normalized_updates.update({
@@ -4518,6 +4965,7 @@ class AccountService:
                         (account or {}).get("refresh_token"),
                         (account or {}).get("id_token"),
                         (account or {}).get("password"),
+                        (account or {}).get("totp_secret"),
                     )
                     if value
                 )
@@ -5180,6 +5628,7 @@ class AccountService:
                     "refresh_token",
                     "id_token",
                     "password",
+                    "totp_secret",
                     "type",
                     "plan_type",
                     "export_type",
@@ -5241,6 +5690,9 @@ class AccountService:
             password = str(account.get("password") or "").strip()
             if password:
                 item["password"] = password
+            totp_secret = str(account.get("totp_secret") or "").strip()
+            if totp_secret:
+                item["totp_secret"] = totp_secret
             items.append(item)
         return items
 

@@ -29,6 +29,8 @@ _IMPORT_SECRET_KEYS = {
     "proxyusername",
     "refreshtoken",
     "secretkey",
+    "totp",
+    "totpsecret",
     "token",
 }
 _IMPORT_PROXY_KEYS = {"proxy", "proxyurl"}

@@ -606,7 +606,72 @@
               </div>
 
               <div class="min-h-[clamp(26rem,55vh,42rem)] p-4">
-                <div v-if="importMode === 'oauth_login'" class="space-y-3">
+                <div v-if="importMode === 'purchase_text'" class="space-y-3">
+                  <ImportModePanel
+                    title="导入购买账号文本"
+                    description="每行一条：邮箱----密码----2FA密钥，也兼容 --- 分隔、邮箱链接、Access Token 和 Refresh Token。凭据保存在 Application Database，不显示在列表中。"
+                  />
+                  <textarea
+                    :value="purchaseText"
+                    rows="10"
+                    class="ui-textarea-sm font-mono"
+                    placeholder="name@example.com----password----BASE32SECRET"
+                    :disabled="importBusy"
+                    @input="updatePurchaseText(($event.target as HTMLTextAreaElement).value)"
+                  ></textarea>
+                  <div class="flex flex-wrap items-end gap-3">
+                    <label class="block min-w-[12rem] flex-1 text-xs">
+                      <span class="ui-field-label">代理（可选）</span>
+                      <Input
+                        :model-value="purchaseProxy"
+                        block
+                        placeholder="http://127.0.0.1:7890"
+                        :disabled="importBusy"
+                        @update:model-value="purchaseProxy = $event"
+                      />
+                    </label>
+                    <label class="flex items-center gap-2 pb-2 text-xs text-muted-foreground">
+                      <Checkbox v-model="purchaseSkipInvalid" :disabled="importBusy" />
+                      跳过错误行
+                    </label>
+                  </div>
+                  <div class="flex flex-wrap justify-end gap-2">
+                    <Button size="xs" variant="outline" :disabled="importBusy" @click="openPurchaseFileDialog">
+                      读取 TXT 文件
+                    </Button>
+                    <Button size="xs" variant="outline" :disabled="importBusy || !purchaseText.trim()" @click="checkPurchaseImport">
+                      检查账号格式
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      :disabled="importBusy || !purchasePreview || purchasePreview.valid === 0"
+                      @click="startPurchaseImport"
+                    >
+                      {{ importBusy ? '导入中...' : '开始导入' }}
+                    </Button>
+                  </div>
+                  <SurfaceBox v-if="purchasePreview" tone="muted" density="compact">
+                    有效 {{ purchasePreview.valid }} · 错误 {{ purchasePreview.invalid }} · 重复 {{ purchasePreview.duplicates }} · 已有 {{ purchasePreview.existing }}
+                  </SurfaceBox>
+                  <SurfaceBox v-if="purchasePreview" class="max-h-64 overflow-auto" density="compact">
+                    <div
+                      v-for="row in purchasePreview.rows"
+                      :key="row.line"
+                      class="flex flex-wrap items-center justify-between gap-2 border-b border-border py-1.5 last:border-b-0"
+                    >
+                      <span class="min-w-0 truncate text-xs text-foreground">第 {{ row.line }} 行 · {{ row.email || '无邮箱' }}</span>
+                      <span class="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                        <span v-if="row.has_2fa">2FA</span>
+                        <StateBadge :tone="row.status === 'valid' ? 'success' : 'danger'" size="xs">
+                          {{ row.status_label }}
+                        </StateBadge>
+                      </span>
+                    </div>
+                  </SurfaceBox>
+                </div>
+
+                <div v-else-if="importMode === 'oauth_login'" class="space-y-3">
                   <ImportModePanel
                     title="OAuth 登录已有账号"
                     description="用浏览器登录 ChatGPT，回填 callback URL 后保存 RT，用于 AT 临期自动续期。"
@@ -774,6 +839,7 @@
     />
 
     <input ref="manualTokenFileInputRef" type="file" accept=".txt,text/plain" class="hidden" @change="handleManualTokenFileChange" />
+    <input ref="purchaseFileInputRef" type="file" accept=".txt,text/plain" class="hidden" @change="handlePurchaseFileChange" />
     <input ref="accountFileInputRef" type="file" accept=".json,application/json" multiple class="hidden" @change="handleAccountFileChange" />
   </div>
 </template>
@@ -866,6 +932,10 @@ const {
   oauthRedirectUriPrefix,
   manualTokenText,
   sessionJsonText,
+  purchaseText,
+  purchaseProxy,
+  purchaseSkipInvalid,
+  purchasePreview,
   accountGroups,
   proxyGroups,
   accountGroupsLoading,
@@ -909,6 +979,7 @@ const {
   selectAllAccounts,
   toggleSelectAllVisible,
   setImportMode,
+  updatePurchaseText,
   openImportModal,
   closeImportModal,
   testAccountProxy,
@@ -927,6 +998,9 @@ const {
   importManualTokenText,
   importTokenTextFile,
   importSessionJson,
+  checkPurchaseImport,
+  loadPurchaseTextFile,
+  startPurchaseImport,
   startOAuthLogin,
   openOAuthAuthorizeUrl,
   copyOAuthAuthorizeUrl,
@@ -966,6 +1040,7 @@ watch(
 )
 
 const manualTokenFileInputRef = ref<HTMLInputElement | null>(null)
+const purchaseFileInputRef = ref<HTMLInputElement | null>(null)
 const accountFileInputRef = ref<HTMLInputElement | null>(null)
 const remoteImportBusy = ref(false)
 const accountToolbarMenuClass = 'shrink-0 whitespace-nowrap'
@@ -975,6 +1050,7 @@ const accountToolbarSecondaryClass = `${accountToolbarButtonClass} text-muted-fo
 const accountSourceOptions = [
   { label: 'Web', value: 'web' },
   { label: 'Codex', value: 'codex' },
+  { label: '购买账号', value: 'purchase' },
 ] as const
 const importModalBusy = computed(() => importBusy.value || remoteImportBusy.value)
 const resolvedImportTargetGroupId = computed(() => (
@@ -1023,6 +1099,18 @@ function openManualTokenFile() {
   if (!manualTokenFileInputRef.value || importBusy.value) return
   manualTokenFileInputRef.value.value = ''
   manualTokenFileInputRef.value.click()
+}
+
+function openPurchaseFileDialog() {
+  if (!purchaseFileInputRef.value || importBusy.value) return
+  purchaseFileInputRef.value.value = ''
+  purchaseFileInputRef.value.click()
+}
+
+async function handlePurchaseFileChange(event: Event) {
+  const target = event.target as HTMLInputElement | null
+  await loadPurchaseTextFile(target?.files?.[0])
+  if (target) target.value = ''
 }
 
 async function handleManualTokenFileChange(event: Event) {

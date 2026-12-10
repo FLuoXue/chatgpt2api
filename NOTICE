@@ -11,6 +11,16 @@ Upstream MIT-licensed code
 This project includes code derived from basketikun/chatgpt2api:
 https://github.com/basketikun/chatgpt2api
 
+The purchased-account text format and password/TOTP authentication approach
+were compared with yang0/magpie-gptfree (MIT):
+https://github.com/yang0/magpie-gptfree
+
+Copyright (c) 2026 yang0
+
+The sentinel challenge helper is adapted from the MIT-licensed helper
+distributed with that project; the source project attributes it to
+basketikun/chatgpt2api above.
+
 The upstream code remains subject to the following notice and license. Code
 covered by that notice may continue to be used under its original MIT terms.
 

@@ -90,6 +90,7 @@ for verification and protocol evidence.
 | Editable File Tasks and Assets | `EditableFileTaskService` | Owner-scoped task commands and public asset resolution | `EditableFileTaskRepository` plus filesystem assets |
 | Prompt Sources and Prompt Library | `PromptLibraryService` | Revisioned merged library and source health | `PromptLibraryRepository` |
 | CPA/Sub2API imports | `CPAImportService`, `Sub2APIImportService`, `RemoteImportJobCoordinator`, `RemoteAccountImportJob` | One import-job lifecycle and final batch result | Remote-import configuration repository plus Account Repository |
+| Purchased account import and relogin | `account_purchase_import`, `account_password_login`, `AccountService` | Masked preview, row events, account mutation, RT-first/password-fallback Access Token recovery | Account Repository plus existing process-memory operation progress |
 | Online update | `UpdateStatusService`, `UpdateService` | Availability projection and update-task lifecycle | GitHub Release metadata, managed runtime directory, `data/update_task.json` |
 
 The repositories share the engine created by

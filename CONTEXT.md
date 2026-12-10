@@ -14,6 +14,13 @@ _Avoid_: User, user key, login account
 The Access Token required by an Upstream Account plus its optional Refresh Token and ID Token. The backend projects Access Token state as `valid`, `expiring`, or `invalid`, and Refresh Token state as `valid`, `missing`, or `invalid`; only a confirmed terminal refresh failure makes a present Refresh Token invalid.
 _Avoid_: User Key, frontend-derived token state, login retention setting
 
+**Purchased Account Relogin**:
+The optional saved email, password, and Base32 TOTP secret that an administrator
+imported for an Upstream Account. It is used only after Refresh Token renewal is
+absent or terminally unavailable; it is not returned in account list/detail
+projections or operation events.
+_Avoid_: Login retention setting, browser session, User Key
+
 **Account Pool**:
 The set of upstream accounts eligible for selection under the current model, status, quota, and policy filters.
 _Avoid_: User pool

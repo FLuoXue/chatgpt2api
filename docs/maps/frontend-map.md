@@ -38,6 +38,11 @@ HoverCard, without an extra badge or table column. They describe historical
 operations, not a permanently empty account. List rendering does not fetch
 upstream settings or memory contents.
 
+The same import modal provides purchased-account text import. Its runtime owns the
+text/file draft, format-check request and operation polling; the backend returns
+masked rows, labels, counts and per-row events. The page never derives account
+success from the text or renders password, TOTP, AT, RT or ID Token values.
+
 ## Data path
 
 ```mermaid

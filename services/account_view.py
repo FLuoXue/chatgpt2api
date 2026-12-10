@@ -63,6 +63,7 @@ _PLAN_LABELS = {
 _SOURCE_LABELS = {
     "web": "Web",
     "codex": "Codex",
+    "purchase": "购买账号",
 }
 
 
@@ -97,6 +98,9 @@ def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
         _text(account.get("refresh_token")),
         access_confirmed_invalid=remotely_invalid,
         refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+        has_password_relogin=bool(
+            _text(account.get("email")) and str(account.get("password") or "")
+        ),
     )
     access = availability.access
     refresh_status = availability.refresh_status
@@ -186,7 +190,7 @@ def _status(
     elif backend_category == "abnormal":
         reason_code, reason = "auth_invalid", "远程确认账号登录态已失效"
     elif category == "abnormal":
-        reason_code, reason = "credentials_unavailable", "AT 已失效，且没有可用 RT，账号无法参与调度"
+        reason_code, reason = "credentials_unavailable", "AT 已失效，且没有可用的 RT 或购买账号重登凭据"
     elif backend_category == "limited":
         reason_code, reason = "image_quota_exhausted", "远程确认图片额度已用完"
     elif remote_result == "pending":
@@ -194,7 +198,7 @@ def _status(
     elif remote_result == "error" or raw_error:
         reason_code, reason = "remote_check_failed", "最近一次账号检测失败，尚未确认账号失效"
     elif credential_lifecycle["credential_availability"] == "recoverable":
-        reason_code, reason = "access_token_refresh_required", "AT 已失效，将使用 RT 自动刷新"
+        reason_code, reason = "access_token_refresh_required", "AT 已失效，将使用 RT 或购买账号凭据自动恢复"
     else:
         reason_code, reason = "", "账号已启用，当前凭据可调用"
 
@@ -382,6 +386,7 @@ def account_row(
         "last_remote_checked_at": _timestamp_seconds(account.get("last_remote_checked_at")),
         "created_at": _timestamp_seconds(account.get("created_at")),
         "last_used_at": _timestamp_seconds(account.get("last_used_at")),
+        "last_password_relogin_at": _timestamp_seconds(account.get("last_password_relogin_at")),
     }
 
 

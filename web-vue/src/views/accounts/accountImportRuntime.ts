@@ -3,6 +3,7 @@ import { nextTick, ref } from 'vue'
 import { accountsApi, type AccountImportPayload, type AccountSourceType } from '@/api/accounts'
 import {
   accountImportsApi,
+  type PurchaseImportPreview,
   type RemoteAccountImportStarted,
 } from '@/api/accountImports'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
@@ -18,6 +19,7 @@ export {
 } from './remoteAccountImportTrackingRuntime'
 
 export const ACCOUNT_IMPORT_MODE_CATALOG = [
+  { label: '导入购买账号文本', value: 'purchase_text' },
   { label: 'OAuth 登录已有账号', value: 'oauth_login' },
   { label: '导入完整备份文件', value: 'backup_json' },
   { label: '导入 Access Token', value: 'access_token' },
@@ -148,7 +150,7 @@ export function parseSessionJsonPayload(rawText: string) {
 export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   const importBusy = ref(false)
   const showImportModal = ref(false)
-  const importMode = ref<AccountImportMode>('access_token')
+  const importMode = ref<AccountImportMode>('purchase_text')
   const importTargetGroupValue = ref('__preserve__')
   const oauthEmailHint = ref('')
   const oauthCallbackText = ref('')
@@ -157,6 +159,10 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   const oauthRedirectUriPrefix = ref('')
   const manualTokenText = ref('')
   const sessionJsonText = ref('')
+  const purchaseText = ref('')
+  const purchaseProxy = ref('')
+  const purchaseSkipInvalid = ref(false)
+  const purchasePreview = ref<PurchaseImportPreview | null>(null)
   const toast = useToast()
   const confirmDialog = useConfirmDialog()
 
@@ -169,7 +175,130 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     importMode.value = mode
   }
 
-  async function openImportModal(mode: AccountImportMode = 'access_token') {
+  async function checkPurchaseImport() {
+    const text = purchaseText.value.trim()
+    if (!text) {
+      toast.warning('请先粘贴账号文本或选择 TXT 文件')
+      return
+    }
+    importBusy.value = true
+    try {
+      purchasePreview.value = await accountImportsApi.previewPurchaseAccounts(text)
+    } catch (error) {
+      options.setError('检查账号文本失败', error)
+    } finally {
+      importBusy.value = false
+    }
+  }
+
+  function updatePurchaseText(value: string) {
+    purchaseText.value = value
+    purchasePreview.value = null
+  }
+
+  async function loadPurchaseTextFile(file: File | null | undefined) {
+    if (!file) return
+    importBusy.value = true
+    try {
+      purchaseText.value = await file.text()
+      purchasePreview.value = null
+    } catch (error) {
+      options.setError('读取账号文本失败', error)
+    } finally {
+      importBusy.value = false
+    }
+  }
+
+  async function startPurchaseImport() {
+    const text = purchaseText.value.trim()
+    if (!text) {
+      toast.warning('请先粘贴账号文本或选择 TXT 文件')
+      return
+    }
+    const preview = purchasePreview.value
+    if (!preview) {
+      toast.warning('请先检查账号格式')
+      return
+    }
+    if (preview.invalid > 0 && !purchaseSkipInvalid.value) {
+      toast.warning('存在格式错误行，请修正或勾选跳过错误行')
+      return
+    }
+    if (preview.valid <= 0) {
+      toast.warning('没有可导入的有效账号')
+      return
+    }
+    const confirmed = await confirmDialog.ask({
+      title: '导入购买账号',
+      message: `即将登录并导入 ${preview.valid} 个账号。密码和 2FA 密钥会保存到当前 Application Database，用于后续自动重登。是否继续？`,
+      confirmText: '开始导入',
+      cancelText: '取消',
+    })
+    if (!confirmed) return
+
+    importBusy.value = true
+    showImportModal.value = false
+    const total = preview.valid + (purchaseSkipInvalid.value ? preview.invalid : 0)
+    await options.bulkProgress.start('导入购买账号', total, 'import')
+    options.bulkProgress.update({
+      total,
+      processed: 0,
+      stage: 'read_credentials',
+      stage_label: '正在登录账号',
+    })
+    let progressId = ''
+    try {
+      const started = await accountImportsApi.startPurchaseImport({
+        text,
+        skip_invalid: purchaseSkipInvalid.value,
+        target_group_id: targetGroupId(),
+        proxy: purchaseProxy.value.trim(),
+      })
+      progressId = String(started.progress_id || '').trim()
+      if (!progressId) throw new Error('后端没有返回导入进度')
+      const startedAt = Date.now()
+      while (Date.now() - startedAt < 2 * 60 * 60 * 1000) {
+        const progress = await accountsApi.getOperationProgress(progressId)
+        options.bulkProgress.update({
+          ...progress,
+          total,
+          processed: Math.min(total, Number(progress.processed || 0)),
+          done: false,
+        })
+        if (progress.done || progress.error) break
+        await new Promise((resolve) => window.setTimeout(
+          resolve,
+          Date.now() - startedAt < 60_000 ? 750 : 1_500,
+        ))
+      }
+      const final = await accountsApi.getOperationProgress(progressId)
+      options.bulkProgress.finish({
+        ...final,
+        total,
+        processed: Math.min(total, Number(final.processed || 0)),
+      })
+      if (final.error) throw new Error(final.error)
+      purchasePreview.value = null
+      purchaseText.value = ''
+      refreshAccountListInBackground()
+    } catch (error) {
+      const message = options.normalizeErrorMessage(error)
+      options.bulkProgress.finish({
+        total,
+        processed: Number(options.bulkProgress.refreshProgress.value?.processed || 0),
+        stage: 'completed',
+        stage_label: '完成',
+        error: message,
+        import_result: { added: 0, skipped: 0, synced: 0, failed: 1 },
+      })
+      options.setError('购买账号导入失败', error, false)
+    } finally {
+      importBusy.value = false
+      options.bulkProgress.end()
+    }
+  }
+
+  async function openImportModal(mode: AccountImportMode = 'purchase_text') {
     if (options.bulkProgress.batchBusy.value) {
       toast.warning('请等待当前账号任务完成')
       return
@@ -706,12 +835,20 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     oauthRedirectUriPrefix,
     manualTokenText,
     sessionJsonText,
+    purchaseText,
+    purchaseProxy,
+    purchaseSkipInvalid,
+    purchasePreview,
     setImportMode,
+    updatePurchaseText,
     openImportModal,
     closeImportModal,
     importManualTokenText,
     importTokenTextFile,
     importSessionJson,
+    checkPurchaseImport,
+    loadPurchaseTextFile,
+    startPurchaseImport,
     startOAuthLogin,
     openOAuthAuthorizeUrl,
     copyOAuthAuthorizeUrl,

@@ -112,7 +112,10 @@ def project_account_operation_presentation(
             _summary_item("failed", "失败", failed, tone="danger" if failed else ""),
         ]
     elif result is not None:
-        failed = len(result.get("errors") or []) if isinstance(result.get("errors"), list) else 0
+        failed = max(
+            len(result.get("errors") or []) if isinstance(result.get("errors"), list) else 0,
+            _count(result.get("failed")),
+        )
         summary_items = []
         if "confirmed" in result:
             pending = _count(result.get("pending"))

@@ -13,6 +13,27 @@ export interface OAuthLoginStartResponse {
   redirect_uri_prefix: string
 }
 
+export type PurchaseImportRowStatus = 'valid' | 'invalid'
+
+export interface PurchaseImportPreviewRow {
+  line: number
+  email: string
+  has_2fa: boolean
+  format: 'password' | 'access_token' | 'invalid'
+  token_state: string
+  existing: boolean
+  status: PurchaseImportRowStatus
+  status_label: string
+}
+
+export interface PurchaseImportPreview {
+  valid: number
+  invalid: number
+  duplicates: number
+  existing: number
+  rows: PurchaseImportPreviewRow[]
+}
+
 export interface CPAImportJob {
   job_id: string
   status: 'pending' | 'running' | 'completed' | 'failed'
@@ -107,6 +128,23 @@ export interface Sub2APIImportGroupBinding {
 }
 
 export const accountImportsApi = {
+  previewPurchaseAccounts: (text: string) =>
+    apiClient.post<{ text: string }, PurchaseImportPreview>(
+      '/api/accounts/purchase-import/preview',
+      { text },
+    ),
+
+  startPurchaseImport: (payload: {
+    text: string
+    skip_invalid: boolean
+    target_group_id: string | null
+    proxy: string
+  }) =>
+    apiClient.post<
+      { text: string; skip_invalid: boolean; target_group_id: string | null; proxy: string },
+      { progress_id: string }
+    >('/api/accounts/purchase-import', payload),
+
   startOAuthLogin: (emailHint = '') =>
     apiClient.post<{ email_hint: string }, OAuthLoginStartResponse>(
       '/api/accounts/oauth/start',

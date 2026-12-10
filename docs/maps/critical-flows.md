@@ -11,6 +11,13 @@ contracts or implementation.
 Manual JSON/credential import writes through the account API and
 `AccountService`. CPA and Sub2API use one shared remote-job lifecycle.
 
+Purchased-account text import is a bounded batch inside `AccountService`. Its
+adapter parses and masks rows, performs one password/TOTP login per valid row,
+saves through `AccountService`, then invokes the existing account/quota sync.
+One failed row is reported as an event and does not stop the remaining rows.
+Access Token renewal remains Refresh-Token-first; password/TOTP login is only a
+fallback after that path is absent or terminally unavailable.
+
 ```mermaid
 sequenceDiagram
     participant UI as Accounts/Settings runtime
